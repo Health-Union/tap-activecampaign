@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.3.1
+  * `contact_tags`: sync incrementally via `/contacts?include=contactTags&filters[updated_after]` instead of a full `/contactTags` scan on every run (DATA-12614)
+
 ## 1.3.0
   * Support python 3.12 [#49](https://github.com/singer-io/tap-activecampaign/pull/49)
 

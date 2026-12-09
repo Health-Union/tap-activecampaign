@@ -1356,13 +1356,78 @@ class ContactLists(ActiveCampaign):
 
 class ContactTags(ActiveCampaign):
     """
-    Get data for contact_tags.
+    Get data for contact_tags incrementally via the contacts endpoint.
+    /contactTags has no updated-date filter (filters[updated_after] is silently ignored),
+    so contacts updated after the bookmark are fetched with their embedded contactTags.
+    Adding/removing a tag updates the contact's udate (DB trigger), so new tags are caught.
+    Reference : https://developers.activecampaign.com/reference/list-all-contacts
     """
     stream_name = 'contact_tags'
     replication_keys = ['updated_timestamp']
-    path = 'contactTags'
+    path = 'contacts'
     data_key = 'contactTags'
     created_timestamp = 'created_timestamp'
+    params = {'include': 'contactTags'}
+
+    def sync(self, client, catalog, state, start_date, path, selected_streams=None, parent=None, parent_id=None, **kwargs):
+        last_datetime = self.get_bookmark(state, self.stream_name, start_date)
+        # Bookmark tracks max contact udate, not tag updated_timestamp.
+        # A contact can be updated for non-tag reasons, which would leave tag
+        # timestamps unchanged and cause an infinite re-fetch if used as the bookmark.
+        # Compare as datetimes: the existing bookmark is UTC ('...Z') while
+        # contact udate carries the account offset (e.g. '-06:00').
+        max_contact_udate = last_datetime
+        max_contact_dttm = strptime_to_utc(last_datetime)
+        offset = 0
+        limit = 100
+        total_records = 0
+        endpoint_total = 0
+
+        LOGGER.info('stream: {}, last_datetime: {}'.format(self.stream_name, last_datetime))
+
+        while offset <= total_records:
+            params = {
+                'offset': offset,
+                'limit': limit,
+                **self.params,
+                'filters[updated_after]': last_datetime,
+            }
+            querystring = '&'.join(['%s=%s' % (k, v) for k, v in params.items()])
+            LOGGER.info('URL for Stream {}: {}{}?{}'.format(
+                self.stream_name, self.client.base_url, path, querystring))
+
+            data = self.client.get(path=path, params=querystring, endpoint=self.stream_name)
+            if not data:
+                break
+
+            time_extracted = utils.now()
+
+            for contact in data.get('contacts', []):
+                udate = contact.get('udate')
+                if udate and strptime_to_utc(udate) > max_contact_dttm:
+                    max_contact_dttm = strptime_to_utc(udate)
+                    max_contact_udate = udate
+
+            contact_tags = self.transform_data(data)
+            if contact_tags:
+                # bookmark_field=None: emit all tags of updated contacts,
+                # including tags created before the bookmark.
+                _, record_count = self.process_records(
+                    catalog=catalog,
+                    stream_name=self.stream_name,
+                    records=contact_tags,
+                    time_extracted=time_extracted,
+                    bookmark_field=None,
+                    max_bookmark_value=None,
+                    last_datetime=last_datetime,
+                )
+                endpoint_total += record_count
+
+            total_records = int(data.get('meta', {}).get('total') or 0)
+            offset += limit
+
+        self.write_bookmark(state, self.stream_name, max_contact_udate)
+        return endpoint_total
 
 class ContactConversions(ActiveCampaign):
     """
